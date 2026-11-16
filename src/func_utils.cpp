@@ -1,8 +1,13 @@
 #include "luacpp/func_utils.h"
+#include "luacpp/lua_ref_object.h"
 #include "luacpp/lua_table.h"
 #include "luacpp/lua_function.h"
 
 namespace luacpp {
+
+ValueConverter::operator LuaRefObject() const {
+    return LuaRefObject(m_l, m_index);
+}
 
 ValueConverter::operator LuaObject() const {
     return LuaObject(m_l, m_index);

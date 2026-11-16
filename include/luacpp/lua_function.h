@@ -37,21 +37,17 @@ private:
 
         bool ok = (lua_pcall(m_l, argc, LUA_MULTRET, 0) == LUA_OK);
         if (!ok) {
-            if (errstr) {
-                *errstr = lua_tostring(m_l, -1);
-            }
+            SetErrorString(m_l, errstr);
             lua_pop(m_l, 1);
             return false;
         }
 
-        if (!callback) {
-            return true;
-        }
-
         const int nresults = lua_gettop(m_l) - top;
-        for (int i = nresults; i > 0; --i) {
-            if (!callback(nresults - i, LuaObject(m_l, -i))) {
-                break;
+        if (callback) {
+            for (int i = nresults; i > 0; --i) {
+                if (!callback(nresults - i, LuaObject(m_l, -i))) {
+                    break;
+                }
             }
         }
 

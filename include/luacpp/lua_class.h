@@ -8,9 +8,6 @@
 
 namespace luacpp {
 
-static constexpr uint32_t CLASS_PARENT_TABLE_IDX = 1;
-static constexpr uint32_t CLASS_INSTANCE_METATABLE_IDX = 2;
-
 static constexpr uint32_t MEMBER_GETTER_IDX = 1;
 static constexpr uint32_t MEMBER_SETTER_IDX = 2;
 
@@ -49,6 +46,10 @@ private:
 
     template <typename... FuncArgType>
     static int luacpp_constructor(lua_State* l) {
+        // the class itself is the first argument of `__call`
+        int nargs = lua_gettop(l) - 1;
+        constexpr int argc = sizeof...(FuncArgType);
+
         // creates a new instance as return value
         lua_newuserdatauv(l, sizeof(T), 1);
 
@@ -56,11 +57,20 @@ private:
         // InitInstance()
         lua_replace(l, 1);
 
-        constexpr uint32_t argc = sizeof...(FuncArgType);
+        // normalize arguments to exactly `argc` values: ignore extra arguments
+        // and pad missing ones with nil
+        if (nargs > argc) {
+            lua_settop(l, argc + 1);
+        } else {
+            for (int i = nargs; i < argc; ++i) {
+                lua_pushnil(l);
+            }
+        }
+
         FunctionCaller<argc + 1>::Execute(InitInstance<FuncArgType...>, l, 0);
 
-        // pops arguments so that the new instance is on the top of lua_State
-        lua_pop(l, argc);
+        // keep only the new instance so that it is the return value
+        lua_settop(l, 1);
 
         lua_pushvalue(l, lua_upvalueindex(1)); // this class
         lua_setiuservalue(l, 1, 1);
@@ -78,7 +88,7 @@ private:
     void DoDefStaticFunction(lua_State* l, const char* name, FuncType&& f) {
         PushSelf();
         lua_getmetatable(l, -1);
-        CreateGenericFunction(l, m_data->gc_table_ref, 1,
+        CreateGenericFunction(l, m_data->gc_table_ref, STATIC_FUNCTION_ARGOFFSET,
                               std::forward<FuncType>(f));
         lua_setfield(l, -2, name);
         lua_pop(l, 2);
@@ -123,13 +133,15 @@ private:
     // functions
     template <typename FuncType>
     LuaClass& DoDefMember(const char* name, FuncType&& f) {
+        using RealFuncType = typename std::remove_cv<
+            typename std::remove_reference<FuncType>::type>::type;
         constexpr int argoffset =
-            (std::is_member_function_pointer<FuncType>::value ? 1 : 0);
+            (std::is_member_function_pointer<RealFuncType>::value ? 1 : 0);
         using ConvertedFuncType = typename std::conditional<
-            (std::is_member_function_pointer<FuncType>::value ||
-             std::is_pointer<FuncType>::value),
-            FuncType,
-            typename FunctionTraits<FuncType>::std_function_type>::type;
+            (std::is_member_function_pointer<RealFuncType>::value ||
+             std::is_pointer<RealFuncType>::value),
+            RealFuncType,
+            typename FunctionTraits<RealFuncType>::std_function_type>::type;
         ConvertedFuncType func(std::forward<FuncType>(f));
         DoDefMemberFunction(m_l, argoffset, name, std::move(func));
         return *this;
@@ -281,7 +293,20 @@ public:
         auto len = lua_rawlen(m_l, -1);
         PushValue(m_l, lclass);
         lua_rawseti(m_l, -2, len + 1);
-        lua_pop(m_l, 1);
+
+        // store the offset of the base class subobject so that pointers to
+        // derived instances can be adjusted before calling base members
+        T* derived = reinterpret_cast<T*>(static_cast<uintptr_t>(0x1000));
+        BaseType* base = static_cast<BaseType*>(derived);
+        auto offset = reinterpret_cast<char*>(base) -
+                      reinterpret_cast<char*>(derived);
+
+        PushSelf();
+        lua_getiuservalue(m_l, -1, CLASS_BASE_OFFSET_TABLE_IDX);
+        lua_remove(m_l, -2);
+        lua_pushinteger(m_l, static_cast<lua_Integer>(offset));
+        lua_rawseti(m_l, -2, len + 1);
+        lua_pop(m_l, 2);
         return *this;
     }
 

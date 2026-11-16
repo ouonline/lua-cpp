@@ -151,12 +151,15 @@ private:
         PushSelf();
         lua_pushnil(m_l);
         while (lua_next(m_l, -2) != 0) {
-            if (!func(T1(m_l, -2), T2(m_l, -1))) {
-                lua_pop(m_l, 3);
+            // duplicate the key because converting a numeric key to a string
+            // in place (e.g. LuaStringRef) would invalidate it for lua_next()
+            lua_pushvalue(m_l, -2);
+            if (!func(T1(m_l, -1), T2(m_l, -2))) {
+                lua_pop(m_l, 4);
                 return false;
             }
 
-            lua_pop(m_l, 1);
+            lua_pop(m_l, 2); // duplicated key and value
         }
         lua_pop(m_l, 1);
 

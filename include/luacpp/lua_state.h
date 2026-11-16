@@ -61,6 +61,33 @@ private:
     static int luacpp_index_for_class_instance(lua_State* l);
     static int luacpp_newindex_for_class_instance(lua_State* l);
 
+    static bool IsClassUserdata(lua_State* l, int index) {
+        if (!lua_isuserdata(l, index)) {
+            return false;
+        }
+
+        if (!lua_getmetatable(l, index)) {
+            return false;
+        }
+
+        lua_getfield(l, -1, "__index");
+        bool is_class = lua_tocfunction(l, -1) == luacpp_index_for_class;
+        lua_pop(l, 2);
+        return is_class;
+    }
+
+    template <typename T>
+    static typename std::enable_if<
+        std::is_default_constructible<T>::value>::type
+    AddDefaultConstructor(LuaClass<T>& lclass) {
+        lclass.DefConstructor();
+    }
+
+    template <typename T>
+    static typename std::enable_if<
+        !std::is_default_constructible<T>::value>::type
+    AddDefaultConstructor(LuaClass<T>&) {}
+
     void CreateClassMetatable(lua_State* l);
     void CreateClassInstanceMetatable(lua_State* l, int (*gc)(lua_State*));
 
@@ -138,8 +165,18 @@ public:
 
     template <typename T>
     LuaClass<T> CreateClass(const char* name = nullptr) {
+        if (name) {
+            lua_getglobal(m_l, name);
+            if (IsClassUserdata(m_l, -1)) {
+                LuaClass<T> ret(m_l, -1);
+                lua_pop(m_l, 1);
+                return ret;
+            }
+            lua_pop(m_l, 1);
+        }
+
         auto ud =
-            (LuaClassData*)lua_newuserdatauv(m_l, sizeof(LuaClassData), 2);
+            (LuaClassData*)lua_newuserdatauv(m_l, sizeof(LuaClassData), 3);
         new (ud) LuaClassData();
         ud->gc_table_ref = m_gc_table_ref;
 
@@ -155,7 +192,12 @@ public:
         CreateClassInstanceMetatable(m_l, luacpp_generic_destructor<T>);
         lua_setiuservalue(m_l, -2, CLASS_INSTANCE_METATABLE_IDX);
 
+        // uservalue 3 is a table of base class subobject offsets
+        lua_newtable(m_l);
+        lua_setiuservalue(m_l, -2, CLASS_BASE_OFFSET_TABLE_IDX);
+
         LuaClass<T> ret(m_l, -1);
+        AddDefaultConstructor(ret);
         if (name) {
             lua_setglobal(m_l, name);
         } else {

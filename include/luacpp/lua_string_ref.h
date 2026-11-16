@@ -1,6 +1,12 @@
 #ifndef __LUA_CPP_LUA_STRING_REF_H__
 #define __LUA_CPP_LUA_STRING_REF_H__
 
+extern "C" {
+#include "lua.h"
+}
+
+#include <cstddef>
+
 namespace luacpp {
 
 struct LuaStringRef final {

@@ -10,11 +10,8 @@ bool LuaObject::ToBool() const {
 }
 
 LuaStringRef LuaObject::ToStringRef() const {
-    size_t len = 0;
-
     PushSelf();
-    const char* str = lua_tolstring(m_l, -1, &len);
-    LuaStringRef ret(str, len);
+    LuaStringRef ret = GetPinnedStringRef(m_l, -1);
     lua_pop(m_l, 1);
 
     return ret;
@@ -22,7 +19,7 @@ LuaStringRef LuaObject::ToStringRef() const {
 
 const char* LuaObject::ToString() const {
     PushSelf();
-    const char* ret = lua_tostring(m_l, -1);
+    const char* ret = GetPinnedString(m_l, -1);
     lua_pop(m_l, 1);
     return ret;
 }

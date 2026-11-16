@@ -1,6 +1,12 @@
 #ifndef __LUA_CPP_LUA_52_53_H__
 #define __LUA_CPP_LUA_52_53_H__
 
+extern "C" {
+#include "lua.h"
+}
+
+#include <cstddef>
+
 // some Lua 5.4 APIs for 5.2 and 5.3
 
 #if LUA_VERSION_NUM >= 502 && LUA_VERSION_NUM < 504

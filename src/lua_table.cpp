@@ -8,25 +8,23 @@ namespace luacpp {
 LuaStringRef LuaTable::GetStringRef(int index) const {
     PushSelf();
     lua_rawgeti(m_l, -1, index);
-    size_t len = 0;
-    const char* str = lua_tolstring(m_l, -1, &len);
+    LuaStringRef ret = GetPinnedStringRef(m_l, -1);
     lua_pop(m_l, 2);
-    return LuaStringRef(str, len);
+    return ret;
 }
 
 LuaStringRef LuaTable::GetStringRef(const char* name) const {
     PushSelf();
     lua_getfield(m_l, -1, name);
-    size_t len = 0;
-    const char* str = lua_tolstring(m_l, -1, &len);
+    LuaStringRef ret = GetPinnedStringRef(m_l, -1);
     lua_pop(m_l, 2);
-    return LuaStringRef(str, len);
+    return ret;
 }
 
 const char* LuaTable::GetString(int index) const {
     PushSelf();
     lua_rawgeti(m_l, -1, index);
-    const char* str = lua_tostring(m_l, -1);
+    const char* str = GetPinnedString(m_l, -1);
     lua_pop(m_l, 2);
     return str;
 }
@@ -34,7 +32,7 @@ const char* LuaTable::GetString(int index) const {
 const char* LuaTable::GetString(const char* name) const {
     PushSelf();
     lua_getfield(m_l, -1, name);
-    const char* str = lua_tostring(m_l, -1);
+    const char* str = GetPinnedString(m_l, -1);
     lua_pop(m_l, 2);
     return str;
 }

@@ -7,6 +7,37 @@ namespace luacpp {
 
 static inline void DummyDeleter(lua_State*) {}
 
+static inline void CheckPcall(lua_State* l, int status) {
+    if (status != LUA_OK) {
+        // rethrow the error object pushed by lua_pcall()
+        lua_error(l);
+    }
+}
+
+static inline void PushBasePointer(lua_State* l, int idx,
+                                   lua_Integer offset) {
+    if (offset == 0) {
+        lua_pushvalue(l, idx);
+    } else {
+        auto ptr = static_cast<char*>(lua_touserdata(l, idx));
+        lua_pushlightuserdata(l, ptr + offset);
+    }
+}
+
+static inline lua_Integer GetBaseOffset(lua_State* l, int class_idx,
+                                        int parent_idx) {
+    parent_idx = lua_absindex(l, parent_idx);
+    lua_Integer offset = 0;
+    lua_getiuservalue(l, class_idx, CLASS_BASE_OFFSET_TABLE_IDX);
+    if (lua_istable(l, -1)) {
+        lua_rawgeti(l, -1, lua_tointeger(l, parent_idx));
+        offset = lua_tointeger(l, -1);
+        lua_pop(l, 1);
+    }
+    lua_pop(l, 1);
+    return offset;
+}
+
 LuaState::LuaState(LuaState&& rhs) {
     m_l = rhs.m_l;
     m_deleter = rhs.m_deleter;
@@ -45,7 +76,12 @@ static inline int CreateGcTable(lua_State* l) {
 }
 
 int LuaState::luacpp_index_for_class(lua_State* l) {
-    auto key = lua_tostring(l, 2);
+    const char* key = lua_tostring(l, 2);
+    if (!key) {
+        // non-string keys cannot match any field exported by c++
+        lua_pushnil(l);
+        return 1;
+    }
 
     lua_getmetatable(l, 1);
     if (lua_isnil(l, -1)) {
@@ -71,7 +107,7 @@ int LuaState::luacpp_index_for_class(lua_State* l) {
 
         lua_pushvalue(l, 1); // userdata
         lua_pushvalue(l, 2); // the key
-        lua_pcall(l, 2, 1, 0);
+        CheckPcall(l, lua_pcall(l, 2, 1, 0));
 
         return 1;
     }
@@ -123,7 +159,12 @@ int LuaState::luacpp_index_for_class(lua_State* l) {
 }
 
 int LuaState::luacpp_newindex_for_class(lua_State* l) {
-    auto key = lua_tostring(l, 2);
+    const char* key = lua_tostring(l, 2);
+    if (!key) {
+        // non-string keys cannot match any field exported by c++
+        lua_pushboolean(l, 0);
+        return 1;
+    }
 
     lua_getmetatable(l, 1);
     if (lua_isnil(l, -1)) {
@@ -173,8 +214,9 @@ int LuaState::luacpp_newindex_for_class(lua_State* l) {
         }
         lua_pushvalue(l, 1); // classdata
         lua_pushvalue(l, 3); // new value
-        lua_pcall(l, 2, 0, 0);
-        return 0;
+        CheckPcall(l, lua_pcall(l, 2, 0, 0));
+        lua_pushboolean(l, 1);
+        return 1;
     }
 
     /* case 2: is not a field exported by c++ */
@@ -190,7 +232,7 @@ int LuaState::luacpp_newindex_for_class(lua_State* l) {
       +--------------+
     */
 
-    // iterate all parents until the key is found
+    // iterate all parents until one of them handles the assignment
     lua_pushnil(l);
     while (lua_next(l, -2) != 0) {
         /*
@@ -205,18 +247,26 @@ int LuaState::luacpp_newindex_for_class(lua_State* l) {
           +--------------+
         */
 
-        // check whether the required filed exists
-        lua_getfield(l, -1, key);
-        if (!lua_isnil(l, -1)) {
-            lua_pushvalue(l, 3);
-            lua_setfield(l, -3, key);
-            return 0;
-        }
+        // delegate to the parent's `__newindex` so that the property is
+        // assigned without invoking its getter
+        lua_getmetatable(l, -1);
+        lua_getfield(l, -1, "__newindex");
 
-        lua_pop(l, 2);
+        lua_pushvalue(l, -3); // the parent class
+        lua_pushvalue(l, 2);  // the key
+        lua_pushvalue(l, 3);  // new value
+        CheckPcall(l, lua_pcall(l, 3, 1, 0));
+
+        bool handled = lua_toboolean(l, -1) != 0;
+        lua_pop(l, 3); // result, __newindex, metatable
+        if (handled) {
+            lua_pushboolean(l, 1);
+            return 1;
+        }
     }
 
-    return 0;
+    lua_pushboolean(l, 0);
+    return 1;
 }
 
 /*
@@ -231,7 +281,12 @@ int LuaState::luacpp_newindex_for_class(lua_State* l) {
   +---------------+
 */
 int LuaState::luacpp_index_for_class_instance(lua_State* l) {
-    auto key = lua_tostring(l, 2);
+    const char* key = lua_tostring(l, 2);
+    if (!key) {
+        // non-string keys cannot match any field exported by c++
+        lua_pushnil(l);
+        return 1;
+    }
 
     // cannot use `lua_getiuservalue` because this userdata may be used as a
     // parent class instance
@@ -275,7 +330,7 @@ int LuaState::luacpp_index_for_class_instance(lua_State* l) {
 
         lua_pushvalue(l, 1); // userdata
         lua_pushvalue(l, 2); // the key
-        lua_pcall(l, 2, 1, 0);
+        CheckPcall(l, lua_pcall(l, 2, 1, 0));
         return 1;
     }
 
@@ -313,6 +368,19 @@ int LuaState::luacpp_index_for_class_instance(lua_State* l) {
     */
 
     lua_getfield(l, -1, key);
+    if (lua_istable(l, -1)) {
+        lua_rawgeti(l, -1, MEMBER_GETTER_IDX);
+        if (lua_isnil(l, -1)) {
+            luaL_error(l, "cannot read `%s`.", key);
+            return 1;
+        }
+
+        lua_pushvalue(l, 1); // userdata
+        lua_pushvalue(l, 2); // the key
+        CheckPcall(l, lua_pcall(l, 2, 1, 0));
+        return 1;
+    }
+
     if (!lua_isnil(l, -1)) {
         return 1;
     }
@@ -384,10 +452,11 @@ int LuaState::luacpp_index_for_class_instance(lua_State* l) {
         */
 
         if (lua_isfunction(l, -1)) {
-            lua_pushvalue(l, 1); // userdata
-            lua_pushvalue(l, 2); // the key
-            lua_pushvalue(l, -5); // parent class
-            lua_pcall(l, 3, 1, 0);
+            lua_Integer offset = GetBaseOffset(l, 3, -4);
+            PushBasePointer(l, 1, offset); // userdata
+            lua_pushvalue(l, 2);           // the key
+            lua_pushvalue(l, -5);          // parent class
+            CheckPcall(l, lua_pcall(l, 3, 1, 0));
             if (!lua_isnil(l, -1)) {
                 return 1;
             }
@@ -436,7 +505,12 @@ int LuaState::luacpp_index_for_class_instance(lua_State* l) {
   +---------------+
 */
 int LuaState::luacpp_newindex_for_class_instance(lua_State* l) {
-    auto key = lua_tostring(l, 2);
+    const char* key = lua_tostring(l, 2);
+    if (!key) {
+        // non-string keys cannot match any field exported by c++
+        lua_pushboolean(l, 0);
+        return 1;
+    }
 
     // cannot use `lua_getiuservalue` because this userdata may be used as a
     // parent class instance
@@ -497,8 +571,9 @@ int LuaState::luacpp_newindex_for_class_instance(lua_State* l) {
         }
         lua_pushvalue(l, 1); // userdata
         lua_pushvalue(l, 3); // new value
-        lua_pcall(l, 2, 0, 0);
-        return 0;
+        CheckPcall(l, lua_pcall(l, 2, 0, 0));
+        lua_pushboolean(l, 1);
+        return 1;
     }
 
     // is not a writable field exported by c++
@@ -544,8 +619,9 @@ int LuaState::luacpp_newindex_for_class_instance(lua_State* l) {
         }
         lua_pushvalue(l, 1); // userdata
         lua_pushvalue(l, 3); // new value
-        lua_pcall(l, 2, 0, 0);
-        return 0;
+        CheckPcall(l, lua_pcall(l, 2, 0, 0));
+        lua_pushboolean(l, 1);
+        return 1;
     }
 
     // is not a writable field exported by c++
@@ -620,16 +696,24 @@ int LuaState::luacpp_newindex_for_class_instance(lua_State* l) {
         */
 
         if (lua_isfunction(l, -1)) {
-            lua_pushvalue(l, 1); // userdata
-            lua_pushvalue(l, 2); // the key
-            lua_pushvalue(l, 3); // new value
-            lua_pushvalue(l, -6); // parent class
-            lua_pcall(l, 4, 0, 0);
-            return 0;
+            lua_Integer offset = GetBaseOffset(l, 4, -4);
+            PushBasePointer(l, 1, offset); // userdata
+            lua_pushvalue(l, 2);           // the key
+            lua_pushvalue(l, 3);           // new value
+            lua_pushvalue(l, -6);          // parent class
+            CheckPcall(l, lua_pcall(l, 4, 1, 0));
+
+            bool handled = lua_toboolean(l, -1) != 0;
+            lua_pop(l, 3); // result, __newindex, metatable
+            if (handled) {
+                lua_pushboolean(l, 1);
+                return 1;
+            }
         }
     }
 
-    return 0;
+    lua_pushboolean(l, 0);
+    return 1;
 }
 
 void LuaState::CreateClassMetatable(lua_State* l) {
@@ -688,17 +772,16 @@ void LuaState::Set(const char* name, const LuaRefObject& lobj) {
 
 const char* LuaState::GetString(const char* name) const {
     lua_getglobal(m_l, name);
-    const char* str = lua_tostring(m_l, -1);
+    const char* str = GetPinnedString(m_l, -1);
     lua_pop(m_l, 1);
     return str;
 }
 
 LuaStringRef LuaState::GetStringRef(const char* name) const {
     lua_getglobal(m_l, name);
-    size_t len = 0;
-    const char* str = lua_tolstring(m_l, -1, &len);
+    LuaStringRef ret = GetPinnedStringRef(m_l, -1);
     lua_pop(m_l, 1);
-    return LuaStringRef(str, len);
+    return ret;
 }
 
 lua_Number LuaState::GetNumber(const char* name) const {
@@ -796,9 +879,7 @@ bool LuaState::DoString(
     const function<bool(uint32_t, const LuaObject&)>& callback) {
     bool ok = (luaL_loadstring(m_l, chunk) == LUA_OK);
     if (!ok) {
-        if (errstr) {
-            *errstr = lua_tostring(m_l, -1);
-        }
+        SetErrorString(m_l, errstr);
         lua_pop(m_l, 1);
         return false;
     }
@@ -814,9 +895,7 @@ bool LuaState::DoFile(
     const function<bool(uint32_t, const LuaObject&)>& callback) {
     bool ok = (luaL_loadfile(m_l, script) == LUA_OK);
     if (!ok) {
-        if (errstr) {
-            *errstr = lua_tostring(m_l, -1);
-        }
+        SetErrorString(m_l, errstr);
         lua_pop(m_l, 1);
         return false;
     }

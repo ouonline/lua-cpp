@@ -3,12 +3,15 @@
 
 extern "C" {
 #include "lua.h"
+#include "lauxlib.h"
 }
 
 #include "lua_52_53.h"
 #include "lua_string_ref.h"
 #include <stdint.h>
+#include <exception>
 #include <functional>
+#include <string>
 
 namespace luacpp {
 
@@ -20,10 +23,61 @@ class LuaFunction;
 template <typename T>
 class LuaClass;
 
+static constexpr uint32_t CLASS_PARENT_TABLE_IDX = 1;
+static constexpr uint32_t CLASS_INSTANCE_METATABLE_IDX = 2;
+static constexpr uint32_t CLASS_BASE_OFFSET_TABLE_IDX = 3;
+
+// converts the value on the top of the stack to a string. It also handles
+// non-string error objects such as tables, nil and booleans.
+inline void SetErrorString(lua_State* l, std::string* errstr) {
+    if (!errstr) {
+        return;
+    }
+
+    size_t len = 0;
+    const char* str = luaL_tolstring(l, -1, &len);
+    if (str) {
+        errstr->assign(str, len);
+    } else {
+        errstr->clear();
+    }
+
+    lua_pop(l, 1); // the string pushed by luaL_tolstring()
+}
+
+// converts the value at `index` to a string and keeps it referenced in the
+// registry, so the returned reference remains valid after the value is popped
+// from the stack (e.g. when a number is converted in a temporary stack slot)
+inline LuaStringRef GetPinnedStringRef(lua_State* l, int index) {
+    index = lua_absindex(l, index);
+
+    size_t len = 0;
+    const char* str = lua_tolstring(l, index, &len);
+    if (!str) {
+        return LuaStringRef();
+    }
+
+    static const char kPinnedStringKey = 0;
+    lua_pushvalue(l, index);
+    lua_rawsetp(l, LUA_REGISTRYINDEX, &kPinnedStringKey);
+    return LuaStringRef(str, len);
+}
+
+inline const char* GetPinnedString(lua_State* l, int index) {
+    return GetPinnedStringRef(l, index).base;
+}
+
 /* -------------------------------------------------------------------------- */
 
 class ValueConverter final {
 private:
+    template <typename T>
+    struct BoolConverter final {
+        T Convert(lua_State* l, int idx) const {
+            return (lua_toboolean(l, idx) != 0);
+        }
+    };
+
     template <typename T>
     struct IntegerConverter final {
         T Convert(lua_State* l, int idx) const {
@@ -58,6 +112,7 @@ public:
         return LuaStringRef(addr, len);
     }
 
+    operator LuaRefObject() const;
     operator LuaObject() const;
     operator LuaTable() const;
     operator LuaFunction() const;
@@ -65,12 +120,15 @@ public:
     template <typename T>
     operator T() const {
         typename std::conditional<
-            std::is_integral<T>::value, IntegerConverter<T>,
+            std::is_same<T, bool>::value, BoolConverter<T>,
             typename std::conditional<
-                std::is_floating_point<T>::value, FloatConverter<T>,
-                typename std::conditional<std::is_pointer<T>::value,
-                                          PointerConverter<T>,
-                                          void>::type>::type>::type converter;
+                std::is_integral<T>::value, IntegerConverter<T>,
+                typename std::conditional<
+                    std::is_floating_point<T>::value, FloatConverter<T>,
+                    typename std::conditional<std::is_pointer<T>::value,
+                                              PointerConverter<T>,
+                                              void>::type>::type>::type>::type
+            converter;
         return converter.Convert(m_l, m_index);
     }
 
@@ -100,6 +158,13 @@ void PushValue(lua_State* l, const LuaClass<T>& cls) {
 }
 
 template <typename T>
+struct BoolPusher final {
+    BoolPusher(lua_State* l, T value) {
+        lua_pushboolean(l, value ? 1 : 0);
+    }
+};
+
+template <typename T>
 struct IntegerPusher final {
     IntegerPusher(lua_State* l, T value) {
         lua_pushinteger(l, value);
@@ -123,12 +188,15 @@ struct PointerPusher final {
 template <typename T>
 void PushValue(lua_State* l, T arg) {
     typename std::conditional<
-        std::is_integral<T>::value, IntegerPusher<T>,
+        std::is_same<T, bool>::value, BoolPusher<T>,
         typename std::conditional<
-            std::is_floating_point<T>::value, FloatPusher<T>,
-            typename std::conditional<std::is_pointer<T>::value,
-                                      PointerPusher<T>, void>::type>::type>::
-        type pusher(l, arg);
+            std::is_integral<T>::value, IntegerPusher<T>,
+            typename std::conditional<
+                std::is_floating_point<T>::value, FloatPusher<T>,
+                typename std::conditional<std::is_pointer<T>::value,
+                                          PointerPusher<T>,
+                                          void>::type>::type>::type>::type pusher(
+        l, arg);
 }
 
 inline void PushValues(lua_State*) {}
@@ -179,6 +247,12 @@ struct FunctionTraits final
 
 /* -------------------------------------------------------------------------- */
 
+template <typename T>
+int luacpp_generic_destructor(lua_State* l);
+
+template <typename T>
+bool IsInstanceOf(lua_State* l, int index);
+
 template <typename FuncType, typename... Argv>
 struct FuncWithReturnValue final {
     FuncWithReturnValue(lua_State* l, const FuncType& f, Argv&&... argv) {
@@ -199,6 +273,12 @@ template <typename FuncType, typename... Argv>
 struct ClassMemberFuncWithReturnValue final {
     ClassMemberFuncWithReturnValue(lua_State* l, const FuncType& f,
                                    Argv&&... argv) {
+        if (!IsInstanceOf<typename FunctionTraits<FuncType>::class_type>(l,
+                                                                        1)) {
+            luaL_error(l, "member function called with an object of the "
+                          "wrong type.");
+        }
+
         auto obj =
             (typename FunctionTraits<FuncType>::class_type*)lua_touserdata(l,
                                                                            1);
@@ -211,6 +291,12 @@ template <typename FuncType, typename... Argv>
 struct ClassMemberFuncWithoutReturnValue final {
     ClassMemberFuncWithoutReturnValue(lua_State* l, const FuncType& f,
                                       Argv&&... argv) {
+        if (!IsInstanceOf<typename FunctionTraits<FuncType>::class_type>(l,
+                                                                        1)) {
+            luaL_error(l, "member function called with an object of the "
+                          "wrong type.");
+        }
+
         auto obj =
             (typename FunctionTraits<FuncType>::class_type*)lua_touserdata(l,
                                                                            1);
@@ -275,14 +361,93 @@ int luacpp_generic_destructor(lua_State* l) {
     return 0;
 }
 
+template <typename T>
+bool IsClassOrBase(lua_State* l, int class_index) {
+    class_index = lua_absindex(l, class_index);
+    if (lua_type(l, class_index) != LUA_TUSERDATA) {
+        return false;
+    }
+
+    // the instance metatable's `__gc` function identifies a class's type
+    lua_getiuservalue(l, class_index, CLASS_INSTANCE_METATABLE_IDX);
+    if (lua_istable(l, -1)) {
+        lua_getfield(l, -1, "__gc");
+        bool match = lua_tocfunction(l, -1) == luacpp_generic_destructor<T>;
+        lua_pop(l, 2);
+        if (match) {
+            return true;
+        }
+    } else {
+        lua_pop(l, 1);
+    }
+
+    lua_getiuservalue(l, class_index, CLASS_PARENT_TABLE_IDX);
+    if (!lua_istable(l, -1)) {
+        lua_pop(l, 1);
+        return false;
+    }
+
+    lua_pushnil(l);
+    while (lua_next(l, -2) != 0) {
+        if (lua_type(l, -1) == LUA_TUSERDATA && IsClassOrBase<T>(l, -1)) {
+            lua_pop(l, 3); // value, key, parent table
+            return true;
+        }
+        lua_pop(l, 1);
+    }
+
+    lua_pop(l, 1);
+    return false;
+}
+
+template <typename T>
+bool IsInstanceOf(lua_State* l, int index) {
+    index = lua_absindex(l, index);
+    if (lua_type(l, index) != LUA_TUSERDATA) {
+        return false;
+    }
+
+    // fast path: the instance is exactly of type T
+    if (lua_getmetatable(l, index)) {
+        lua_getfield(l, -1, "__gc");
+        bool match = lua_tocfunction(l, -1) == luacpp_generic_destructor<T>;
+        lua_pop(l, 2);
+        if (match) {
+            return true;
+        }
+    }
+
+    // slow path: the instance may be of a class derived from T
+    lua_getiuservalue(l, index, 1); // the instance's class
+    bool match = IsClassOrBase<T>(l, -1);
+    lua_pop(l, 1);
+    return match;
+}
+
+static constexpr lua_Integer STATIC_FUNCTION_ARGOFFSET = -1;
+
 // FuncType may be a c-style function or a std::function or a callable object
 template <typename FuncType>
 int luacpp_generic_function(lua_State* l) {
-    auto argoffset = lua_tointeger(l, lua_upvalueindex(1));
-    auto wrapper =
-        (FuncWrapper<FuncType>*)lua_touserdata(l, lua_upvalueindex(2));
-    return FunctionCaller<FunctionTraits<FuncType>::argc>::Execute(
-        wrapper->f, l, argoffset);
+    try {
+        auto argoffset = lua_tointeger(l, lua_upvalueindex(1));
+        if (argoffset == STATIC_FUNCTION_ARGOFFSET) {
+            // static functions may be called with either `Class.func(args)` or
+            // `Class:func(args)`; the latter passes the class as the first
+            // argument
+            constexpr int argc = FunctionTraits<FuncType>::argc;
+            argoffset = (lua_gettop(l) == argc + 1) ? 1 : 0;
+        }
+
+        auto wrapper =
+            (FuncWrapper<FuncType>*)lua_touserdata(l, lua_upvalueindex(2));
+        return FunctionCaller<FunctionTraits<FuncType>::argc>::Execute(
+            wrapper->f, l, argoffset);
+    } catch (const std::exception& e) {
+        return luaL_error(l, "%s", e.what());
+    } catch (...) {
+        return luaL_error(l, "unknown C++ exception");
+    }
 }
 
 // pushes an instance of `luacpp_generic_function`

@@ -1,4 +1,8 @@
 #include <iostream>
+#include <cstdio>
+#include <cstring>
+#include <fstream>
+#include <stdexcept>
 #include "luacpp/luacpp.h"
 #include "test_common.h"
 using namespace luacpp;
@@ -6,6 +10,18 @@ using namespace std;
 
 #undef NDEBUG
 #include <assert.h>
+
+#if defined(__SANITIZE_ADDRESS__)
+#define LUACPP_TEST_HAS_ASAN 1
+#elif defined(__clang__) && defined(__has_feature)
+#if __has_feature(address_sanitizer)
+#define LUACPP_TEST_HAS_ASAN 1
+#endif
+#endif
+
+#ifndef LUACPP_TEST_HAS_ASAN
+#define LUACPP_TEST_HAS_ASAN 0
+#endif
 
 static void TestLuaStateSetGet() {
     LuaState l(luaL_newstate(), true);
@@ -352,3 +368,157 @@ static void TestDoFile() {
     assert(!errstr.empty());
     cerr << "errmsg -> " << errstr << endl;
 }
+
+/* ---------------------- known-issue regression tests ---------------------- */
+
+static void TestBoolConversion() {
+    LuaState l(luaL_newstate(), true);
+    bool value = false;
+
+    l.CreateFunction([&value](bool v) -> void { value = v; },
+                     "IssueTakeBool");
+    l.CreateFunction([]() -> bool { return true; }, "IssueReturnBool");
+
+    string errstr;
+    assert(l.DoString("IssueTakeBool('non-empty string')", &errstr));
+    assert(value);
+
+    value = true;
+    assert(l.DoString("IssueTakeBool(false)", &errstr));
+    assert(!value);
+
+    assert(l.DoString("res = IssueReturnBool(); tp = type(res)", &errstr));
+    assert(l.Get("res").GetType() == LUA_TBOOLEAN);
+    assert(l.Get("res").ToBool());
+    const char* type_name = l.Get("tp").ToString();
+    assert(type_name != nullptr && string(type_name) == "boolean");
+}
+
+static void TestNoCallbackResultLeak() {
+    lua_State* L = luaL_newstate();
+    {
+        LuaState l(L, false);
+        lua_settop(L, 0);
+
+        string errstr;
+        assert(l.DoString("return 1, 2", &errstr));
+        // Invoke() returns before clearing pcall results when no callback
+        // is supplied. DoString() then pops one result instead of the chunk,
+        // leaving the chunk and the remaining values on the stack.
+        assert(lua_gettop(L) == 0);
+        lua_settop(L, 0);
+
+        assert(l.DoString("return 1", &errstr));
+        assert(lua_gettop(L) == 0);
+        lua_settop(L, 0);
+
+        assert(l.DoString("function issue_return_values() return 1, 2 end",
+                          &errstr));
+        assert(lua_gettop(L) == 0);
+        lua_settop(L, 0);
+
+        assert(l.GetFunction("issue_return_values").Execute());
+        assert(lua_gettop(L) == 0);
+        lua_settop(L, 0);
+
+        const char* path = "luacpp_issue_return_values.lua";
+        {
+            ofstream file(path);
+            file << "return 1, 2\n";
+        }
+        assert(l.DoFile(path, &errstr));
+        assert(lua_gettop(L) == 0);
+        lua_settop(L, 0);
+        remove(path);
+    }
+    lua_close(L);
+}
+
+static void TestStringGetterLifetime() {
+#if LUACPP_TEST_HAS_ASAN
+    {
+        LuaState l(luaL_newstate(), true);
+        l.CreateInteger(123456789, "issue_number");
+
+        const char* value = l.GetString("issue_number");
+        assert(value != nullptr);
+        l.DoString("collectgarbage('collect')");
+        // the string was created by converting a number in a temporary
+        // stack slot and then popped. Reading it after GC is a use-after-free.
+        assert(strcmp(value, "123456789") == 0);
+    }
+
+    {
+        LuaState l(luaL_newstate(), true);
+        LuaObject obj = l.CreateInteger(987654321);
+        const char* value = obj.ToString();
+        assert(value != nullptr);
+        l.DoString("collectgarbage('collect')");
+        assert(strcmp(value, "987654321") == 0);
+    }
+
+    {
+        LuaState l(luaL_newstate(), true);
+        LuaTable table = l.CreateTable();
+        table.SetInteger("issue_number", 55555);
+        const char* value = table.GetString("issue_number");
+        assert(value != nullptr);
+        l.DoString("collectgarbage('collect')");
+        assert(strcmp(value, "55555") == 0);
+    }
+#else
+    cout << "[SKIP] TestStringGetterLifetime requires AddressSanitizer"
+         << endl;
+#endif
+}
+
+static void TestNonStringErrorObjects() {
+    LuaState l(luaL_newstate(), true);
+    string errstr;
+
+    // errstr assignment dereferences a NULL returned by lua_tostring().
+    assert(!l.DoString("error({})", &errstr));
+    assert(!l.DoString("error(nil)", &errstr));
+    assert(!l.DoString("error(false)", &errstr));
+    assert(!l.DoString(
+        "local mt = {__tostring=function() return 'boom' end};"
+        "error(setmetatable({}, mt))",
+        &errstr));
+
+    assert(l.DoString("function issue_execute_error() error({}) end",
+                      &errstr));
+    assert(!l.GetFunction("issue_execute_error").Execute(nullptr, &errstr));
+}
+
+static void TestForEachStringRefKey() {
+    LuaState l(luaL_newstate(), true);
+    assert(l.DoString("t = {[1]='a', [2]='b', name='x'}"));
+
+    LuaTable t(l.Get("t"));
+    // constructing LuaStringRef from the lua_next() key converts a
+    // numeric key in place; the next lua_next() call then panics.
+    bool completed = t.ForEach(
+        [](const LuaStringRef&, const LuaStringRef&) -> bool { return true; });
+    assert(completed);
+}
+
+static void TestCxxExceptionAcrossLua() {
+    LuaState l(luaL_newstate(), true);
+    l.CreateFunction(
+        [](int) -> void { throw runtime_error("boom"); }, "IssueThrow");
+
+    string errstr;
+    // the C++ exception is not caught at the export boundary.
+    assert(!l.DoString("IssueThrow(1)", &errstr));
+}
+
+#if 0
+// Issue 13: LuaRefObject has no ValueConverter conversion operator, so this
+// must fail to compile until that issue is fixed. It cannot be added as a
+// runtime test without a separate compile-fail target, and CMakeLists.txt is
+// intentionally left untouched.
+static void CompileCheckLuaRefObjectParameter() {
+    LuaState l(luaL_newstate(), true);
+    l.CreateFunction([](const LuaRefObject&) -> void {}, "issue13");
+}
+#endif

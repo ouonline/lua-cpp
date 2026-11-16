@@ -17,6 +17,8 @@ static const vector<pair<string, void (*)()>> g_test_suite = {
     TEST_CASE(TestFuncWithReturnValue),
     TEST_CASE(TestFuncWithoutReturnValue),
     TEST_CASE(TestFuncWithBuiltinReferenceTypes),
+    TEST_CASE(TestFuncWithBuiltinPointerTypes),
+    TEST_CASE(TestFuncWithPointerToBasicTypes),
     TEST_CASE(TestVariadicArguments),
     TEST_CASE(TestUserdata1),
     TEST_CASE(TestUserdata2),
@@ -38,6 +40,27 @@ static const vector<pair<string, void (*)()>> g_test_suite = {
     TEST_CASE(TestClassStaticMemberInheritance),
     TEST_CASE(TestClassMemberInheritance),
     TEST_CASE(TestClassMemberInheritance3),
+
+    // ----- normal assertions (expected to fail) ----- //
+
+    TEST_CASE(TestBoolConversion),
+    TEST_CASE(TestNoCallbackResultLeak),
+    TEST_CASE(TestStringGetterLifetime),
+    TEST_CASE(TestPropertyCallbackErrors),
+    TEST_CASE(TestStaticPropertyThroughInstance),
+    TEST_CASE(TestInheritedStaticPropertyWrite),
+    TEST_CASE(TestMultipleInheritance),
+    TEST_CASE(TestStaticFunctionDotCall),
+    TEST_CASE(TestCreateClassDocumentedBehavior),
+    TEST_CASE(TestMemberFunctionTypeConfusion),
+    TEST_CASE(TestConstructorArgumentCount),
+
+    // ----- crash/abort cases (expected to fail) ----- //
+
+    TEST_CASE(TestNonStringErrorObjects),
+    TEST_CASE(TestForEachStringRefKey),
+    TEST_CASE(TestCxxExceptionAcrossLua),
+    TEST_CASE(TestNonStringKeys),
 };
 
 int main(void) {
